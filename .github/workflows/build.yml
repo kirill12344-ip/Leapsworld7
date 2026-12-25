@@ -1,0 +1,824 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: debian:bullseye
+    steps:
+      - name: Compiler
+        run: apt-get update && apt-get install -y gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+      - name: Sources
+        run: |
+          mkdir -p out/lepsworld
+          cat > audio.h <<'END_A'
+          /* ---------- звук (SDL2_mixer) ---------- */
+          static int a_on;
+          static float vol_fx = 1.0f, vol_mus = 1.0f;
+          static void *(*rw_open)(const char *, const char *);
+          static int (*mix_open)(int, uint16_t, int, int), (*mix_alloc)(int), (*mix_play)(int, void *, int, int);
+          static void *(*mix_load)(void *, int), *(*mus_load)(const char *), (*mus_free)(void *);
+          static int (*mix_halt)(int), (*mix_volume)(int, int), (*mus_play)(void *, int), (*mus_halt)(void);
+          static int (*mus_volume)(int), (*mus_playing)(void);
+          static void (*mix_pause)(int), (*mix_resume)(int), (*mus_pause)(void), (*mus_resume)(void), (*mus_rewind)(void);
+          static void *music;
+          static struct { char *name; void *chunk; } sounds[128];
+          static int nsounds;
+
+          static void audio_init(void) {
+              if (!dlopen("libSDL2_mixer-2.0.so.0", RTLD_NOW | RTLD_GLOBAL)) { printf("нет звука: %s\n", dlerror()); return; }
+              rw_open = gl("SDL_RWFromFile");
+              mix_open = gl("Mix_OpenAudio"); mix_alloc = gl("Mix_AllocateChannels");
+              mix_play = gl("Mix_PlayChannelTimed"); mix_load = gl("Mix_LoadWAV_RW");
+              mix_halt = gl("Mix_HaltChannel"); mix_volume = gl("Mix_Volume");
+              mix_pause = gl("Mix_Pause"); mix_resume = gl("Mix_Resume");
+              mus_load = gl("Mix_LoadMUS"); mus_free = gl("Mix_FreeMusic"); mus_play = gl("Mix_PlayMusic");
+              mus_halt = gl("Mix_HaltMusic"); mus_volume = gl("Mix_VolumeMusic"); mus_playing = gl("Mix_PlayingMusic");
+              mus_pause = gl("Mix_PauseMusic"); mus_resume = gl("Mix_ResumeMusic"); mus_rewind = gl("Mix_RewindMusic");
+              if (mix_open(44100, 0x8010, 2, 1024)) {
+                  const char *(*err)(void) = gl("SDL_GetError");
+                  printf("нет звука: %s\n", err()); return;
+              }
+              mix_alloc(16);
+              a_on = 1;
+              printf("звук включён\n");
+          }
+
+          /* игра даёт имя внутри assets; launcher распаковал звуки в папку assets */
+          static void sound_path(const char *name, char *out, size_t n) {
+              if (!strncmp(name, "assets/", 7)) name += 7;
+              snprintf(out, n, "assets/%s", name);
+          }
+          static void *effect(const char *name) {
+              for (int i = 0; i < nsounds; i++)
+                  if (!strcmp(sounds[i].name, name)) return sounds[i].chunk;
+              if (nsounds == 128) return NULL;
+              char p[512];
+              sound_path(name, p, sizeof p);
+              void *rw = rw_open(p, "rb"), *c = rw ? mix_load(rw, 1) : NULL;
+              if (!c) printf("не загружен звук %s\n", p);
+              sounds[nsounds].name = strdup(name);
+              return sounds[nsounds++].chunk = c;
+          }
+          static void volumes(void) {
+              if (!a_on) return;
+              mix_volume(-1, vol_fx * 128);
+              mus_volume(vol_mus * 128);
+          }
+          static int play_effect(const char *name, int loop) {
+              void *c = a_on ? effect(name) : NULL;
+              if (!c) return 0;
+              int ch = mix_play(-1, c, loop ? -1 : 0, -1);
+              if (ch >= 0) mix_volume(ch, vol_fx * 128);
+              return ch + 1;
+          }
+          static void play_music(const char *name, int loop) {
+              if (!a_on) return;
+              char p[512];
+              sound_path(name, p, sizeof p);
+              mus_halt();
+              if (music) mus_free(music);
+              music = mus_load(p);
+              if (!music) { printf("не загружена музыка %s\n", p); return; }
+              mus_play(music, loop ? -1 : 1);
+              volumes();
+          }
+          static float clamp01(double v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+          END_A
+          cat > java.h <<'END_J'
+          /* setjmp/longjmp: буфер Android меньше, чем в glibc, поэтому свои */
+          #ifdef __arm__
+          extern void a_setjmp(void), a_longjmp(void);
+          __asm__(".pushsection .text\n.syntax unified\n.arm\n.fpu vfpv3\n.align 2\n"
+                  ".type a_setjmp,%function\na_setjmp:\n stmia r0!,{r4-r11}\n str sp,[r0],#4\n str lr,[r0],#4\n"
+                  " vstmia r0!,{d8-d15}\n mov r0,#0\n bx lr\n"
+                  ".type a_longjmp,%function\na_longjmp:\n ldmia r0!,{r4-r11}\n ldr sp,[r0],#4\n ldr lr,[r0],#4\n"
+                  " vldmia r0!,{d8-d15}\n movs r0,r1\n moveq r0,#1\n bx lr\n.thumb\n.popsection\n");
+          #else
+          #define a_setjmp _setjmp
+          #define a_longjmp longjmp
+          #endif
+
+          static int a_fstat(int fd, void *out) {
+              struct stat st;
+              if (fstat(fd, &st)) return -1;
+              memset(out, 0, 104);
+              uint32_t mode = st.st_mode;
+              int64_t size = st.st_size;
+              memcpy((char *)out + 16, &mode, 4);
+              memcpy((char *)out + 48, &size, 8);
+              return 0;
+          }
+
+          #include "audio.h"
+
+          /* ---------- поддельная Java ---------- */
+          typedef struct { int len; char data[]; } Bytes;
+          static void *jenv_table[240];
+          static void **jenv = jenv_table;
+          static void (*init_bitmap)(void *, void *, int, int, void *);
+
+          static struct { char *k, *v; } prefs[2000];
+          static int nprefs;
+          static const char *pref_get(const char *k) {
+              for (int i = 0; i < nprefs; i++) if (!strcmp(prefs[i].k, k)) return prefs[i].v;
+              return NULL;
+          }
+          static void pref_put(const char *k, const char *v) {
+              int i = 0;
+              while (i < nprefs && strcmp(prefs[i].k, k)) i++;
+              if (i == 2000) return;
+              if (i == nprefs) { prefs[i].k = strdup(k); nprefs++; } else free(prefs[i].v);
+              prefs[i].v = strdup(v);
+              FILE *f = fopen("save/prefs.txt", "w");
+              if (!f) return;
+              for (i = 0; i < nprefs; i++) fprintf(f, "%s\t%s\n", prefs[i].k, prefs[i].v);
+              fclose(f);
+          }
+          static void pref_load(void) {
+              static char line[4096];
+              FILE *f = fopen("save/prefs.txt", "r");
+              if (!f) return;
+              while (nprefs < 2000 && fgets(line, sizeof line, f)) {
+                  char *t = strchr(line, '\t');
+                  if (!t) continue;
+                  *t++ = 0; t[strcspn(t, "\n")] = 0;
+                  prefs[nprefs].k = strdup(line); prefs[nprefs++].v = strdup(t);
+              }
+              fclose(f);
+          }
+
+          /* идентификатор метода: строка "имя сигнатура", каждая выводится в лог один раз */
+          static void *j_method(void *env, void *cls, const char *name, const char *sig) {
+              static char *ids[512]; static int n;
+              char buf[512];
+              snprintf(buf, sizeof buf, "%s %s", name, sig);
+              for (int i = 0; i < n; i++) if (!strcmp(ids[i], buf)) return ids[i];
+              printf("Java: %s.%s\n", cls ? (char *)cls : "?", buf);
+              if (n == 512) return strdup(buf);
+              return ids[n++] = strdup(buf);
+          }
+          #define IS(x) (!strncmp(id, x " ", sizeof x))
+
+          static void j_void(void *env, void *cls, const char *id, va_list ap) {
+              if (IS("createTextBitmap") || IS("createTextBitmapShadowStroke")) {
+                  const char *text = va_arg(ap, char *); va_arg(ap, char *);
+                  int size = va_arg(ap, int);
+                  if (IS("createTextBitmapShadowStroke")) { va_arg(ap, double); va_arg(ap, double); va_arg(ap, double); }
+                  va_arg(ap, int);
+                  int w = va_arg(ap, int), h = va_arg(ap, int);
+                  if (size <= 0 || size > 256) size = 16;
+                  if (w <= 0) w = strlen(text) * size / 2 + 1;
+                  if (h <= 0) h = size + 4;
+                  if (w > 1024) w = 1024;
+                  if (h > 1024) h = 1024;
+                  Bytes *b = calloc(1, sizeof *b + w * h * 4); /* пока пустой текст */
+                  b->len = w * h * 4;
+                  if (init_bitmap) init_bitmap(&jenv, NULL, w, h, b);
+                  free(b);
+              } else if (IS("preloadEffect")) {
+                  const char *n = va_arg(ap, char *); if (a_on) effect(n);
+              } else if (IS("playBackgroundMusic")) {
+                  const char *n = va_arg(ap, char *); play_music(n, va_arg(ap, int));
+              } else if (IS("setEffectsVolume")) {
+                  vol_fx = clamp01(va_arg(ap, double)); volumes();
+              } else if (IS("setBackgroundMusicVolume")) {
+                  vol_mus = clamp01(va_arg(ap, double)); volumes();
+              } else if (a_on && (IS("stopEffect") || IS("pauseEffect") || IS("resumeEffect"))) {
+                  int ch = va_arg(ap, int) - 1;
+                  if (ch < 0) return;
+                  if (IS("stopEffect")) mix_halt(ch); else if (IS("pauseEffect")) mix_pause(ch); else mix_resume(ch);
+              } else if (a_on && IS("stopAllEffects")) mix_halt(-1);
+              else if (a_on && IS("pauseAllEffects")) mix_pause(-1);
+              else if (a_on && IS("resumeAllEffects")) mix_resume(-1);
+              else if (a_on && IS("stopBackgroundMusic")) mus_halt();
+              else if (a_on && IS("pauseBackgroundMusic")) mus_pause();
+              else if (a_on && IS("resumeBackgroundMusic")) mus_resume();
+              else if (a_on && IS("rewindBackgroundMusic")) mus_rewind();
+              else if (IS("setStringForKey")) {
+                  const char *k = va_arg(ap, char *); pref_put(k, va_arg(ap, char *));
+              } else if (IS("setBoolForKey") || IS("setIntegerForKey")) {
+                  const char *k = va_arg(ap, char *); char v[32];
+                  snprintf(v, sizeof v, "%d", va_arg(ap, int)); pref_put(k, v);
+              } else if (IS("setFloatForKey") || IS("setDoubleForKey")) {
+                  const char *k = va_arg(ap, char *); char v[64];
+                  snprintf(v, sizeof v, "%.17g", va_arg(ap, double)); pref_put(k, v);
+              } else if (IS("terminateProcess")) exit(0);
+          }
+          static void *j_object(void *env, void *cls, const char *id, va_list ap) {
+              if (IS("getCocos2dxWritablePath")) {
+                  static char path[1024];
+                  if (getcwd(path, sizeof path - 8)) strcat(path, "/save/");
+                  return strdup(path);
+              }
+              if (IS("getCurrentLanguage")) return strdup("en");
+              if (IS("getCocos2dxPackageName")) return strdup("at.nerbrothers.SuperJump");
+              if (IS("getStringForKey")) {
+                  const char *k = va_arg(ap, char *), *d = va_arg(ap, char *), *v = pref_get(k);
+                  return strdup(v ? v : d);
+              }
+              return strdup("");
+          }
+          static int j_int(void *env, void *cls, const char *id, va_list ap) {
+              if (IS("getDPI")) return 160;
+              if (IS("playEffect")) {
+                  const char *n = va_arg(ap, char *); return play_effect(n, va_arg(ap, int));
+              }
+              if (IS("isBackgroundMusicPlaying")) return a_on && mus_playing();
+              if (IS("runningOnTV")) return 1; /* режим меню для пульта и геймпада */
+              if (IS("getBoolForKey") || IS("getIntegerForKey")) {
+                  const char *k = va_arg(ap, char *); int d = va_arg(ap, int); const char *v = pref_get(k);
+                  return v ? atoi(v) : d;
+              }
+              return 0;
+          }
+          static SOFT float j_float(void *env, void *cls, const char *id, va_list ap) {
+              if (IS("getFloatForKey")) {
+                  const char *k = va_arg(ap, char *); double d = va_arg(ap, double); const char *v = pref_get(k);
+                  return v ? atof(v) : d;
+              }
+              if (IS("getBackgroundMusicVolume")) return vol_mus;
+              if (IS("getEffectsVolume")) return vol_fx;
+              return 1.0f;
+          }
+          static SOFT double j_double(void *env, void *cls, const char *id, va_list ap) {
+              if (IS("getDoubleForKey")) {
+                  const char *k = va_arg(ap, char *); double d = va_arg(ap, double); const char *v = pref_get(k);
+                  return v ? atof(v) : d;
+              }
+              return 0;
+          }
+
+          static void *j_class(void *env, const char *n) { return strdup(n); }
+          static void *j_same(void *env, void *o) { return o; }
+          static void *j_objclass(void *env, void *o) { return "object"; }
+          static int j_zero(void) { return 0; }
+          static void *j_newstr(void *env, const char *s) { return strdup(s ? s : ""); }
+          static const char *j_chars(void *env, void *s, uint8_t *copy) { if (copy) *copy = 0; return s ? s : ""; }
+          static int j_strlen(void *env, void *s) { return s ? strlen(s) : 0; }
+          static int j_arrlen(void *env, Bytes *b) { return b->len; }
+          static void *j_newbytes(void *env, int n) { Bytes *b = calloc(1, sizeof *b + n); b->len = n; return b; }
+          static void j_getbytes(void *env, Bytes *b, int at, int n, void *out) { memcpy(out, b->data + at, n); }
+          static void j_setbytes(void *env, Bytes *b, int at, int n, const void *in) { memcpy(b->data + at, in, n); }
+          static void *j_elements(void *env, Bytes *b, uint8_t *copy) { if (copy) *copy = 0; return b->data; }
+
+          static void unknown_jni(int i) { printf("неизвестная функция JNI номер %d\n", i); abort(); }
+          #define U(a, b) static void u##a##b(void) { unknown_jni(a * 10 + b); }
+          #define U10(a) U(a,0) U(a,1) U(a,2) U(a,3) U(a,4) U(a,5) U(a,6) U(a,7) U(a,8) U(a,9)
+          U10(0) U10(1) U10(2) U10(3) U10(4) U10(5) U10(6) U10(7) U10(8) U10(9) U10(10) U10(11)
+          U10(12) U10(13) U10(14) U10(15) U10(16) U10(17) U10(18) U10(19) U10(20) U10(21) U10(22) U10(23)
+          #define R(a, b) (void *)u##a##b,
+          #define R10(a) R(a,0) R(a,1) R(a,2) R(a,3) R(a,4) R(a,5) R(a,6) R(a,7) R(a,8) R(a,9)
+          static void *const unknowns[240] = {
+              R10(0) R10(1) R10(2) R10(3) R10(4) R10(5) R10(6) R10(7) R10(8) R10(9) R10(10) R10(11)
+              R10(12) R10(13) R10(14) R10(15) R10(16) R10(17) R10(18) R10(19) R10(20) R10(21) R10(22) R10(23)
+          };
+          static void java_init(void) {
+              void **t = jenv_table;
+              memcpy(t, unknowns, sizeof unknowns);
+              t[6] = j_class; t[15] = j_zero; t[16] = j_zero; t[17] = j_zero; t[21] = j_same; t[22] = j_zero; t[23] = j_zero;
+              t[25] = j_same; t[31] = j_objclass; t[33] = j_method; t[113] = j_method;
+              t[115] = j_object; t[118] = j_int; t[130] = j_int; t[136] = j_float; t[139] = j_double; t[142] = j_void;
+              t[62] = j_void; t[38] = j_int; t[50] = j_int; /* те же обработчики для обычных методов */
+              t[35] = j_object;
+              t[167] = j_newstr; t[168] = j_strlen; t[169] = j_chars; t[170] = j_zero;
+              t[171] = j_arrlen; t[176] = j_newbytes; t[184] = j_elements; t[192] = j_zero;
+              t[200] = j_getbytes; t[208] = j_setbytes; t[228] = j_zero;
+          }
+          END_J
+          cat > shims.h <<'END_H'
+          /* Замены функций Android (bionic) */
+          #ifdef __arm__
+          #define SOFT __attribute__((pcs("aapcs"))) /* Android передаёт float в целых регистрах */
+          #else
+          #define SOFT
+          #endif
+
+          static uint8_t *g_base;
+          static uint32_t g_size, g_exidx, g_exidx_n;
+
+          static int a_alog(int prio, const char *tag, const char *fmt, ...) {
+              va_list ap; va_start(ap, fmt);
+              printf("[%d %s] ", prio, tag ? tag : ""); vprintf(fmt, ap); putchar('\n');
+              va_end(ap); return 0;
+          }
+          static void a_assert2(const char *file, int line, const char *fn, const char *e) {
+              printf("ASSERT %s:%d %s: %s\n", file, line, fn, e); abort();
+          }
+          static int *a_errno(void) { return &errno; }
+
+          static char a_ctype_table[257];
+          static const char *a_ctype = a_ctype_table;
+          static void init_ctype(void) {
+              for (int c = 0; c < 128; c++)
+                  a_ctype_table[c + 1] = (isupper(c) ? 1 : 0) | (islower(c) ? 2 : 0) | (isdigit(c) ? 4 : 0) |
+                      (isspace(c) ? 8 : 0) | (ispunct(c) ? 0x10 : 0) | (iscntrl(c) ? 0x20 : 0) |
+                      (isxdigit(c) && !isdigit(c) ? 0x40 : 0) | (c == ' ' ? 0x80 : 0);
+          }
+
+          /* stdin/stdout/stderr Android: массив структур по 84 байта */
+          static char a_sF[3 * 84];
+          static FILE *fix(void *f) {
+              if (f == a_sF) return stdin;
+              if (f == a_sF + 84) return stdout;
+              if (f == a_sF + 168) return stderr;
+              return f;
+          }
+          static int a_vfprintf(void *f, const char *fmt, va_list ap) { return vfprintf(fix(f), fmt, ap); }
+          static int a_fprintf(void *f, const char *fmt, ...) {
+              va_list ap; va_start(ap, fmt); int r = vfprintf(fix(f), fmt, ap); va_end(ap); return r;
+          }
+          static int a_fputs(const char *s, void *f) { return fputs(s, fix(f)); }
+          static int a_fputc(int c, void *f) { return fputc(c, fix(f)); }
+          static int a_fflush(void *f) { return fflush(f ? fix(f) : NULL); }
+          static size_t a_fwrite(const void *p, size_t s, size_t n, void *f) { return fwrite(p, s, n, fix(f)); }
+
+          /* mutex и cond в Android занимают 4 байта: храним там указатель на настоящий объект */
+          static pthread_mutex_t *mtx(uintptr_t *slot) {
+              if (*slot < 0x10000) {
+                  pthread_mutexattr_t at; pthread_mutexattr_init(&at);
+                  if (*slot & 0x4000) pthread_mutexattr_settype(&at, PTHREAD_MUTEX_RECURSIVE);
+                  pthread_mutex_t *m = malloc(sizeof *m);
+                  pthread_mutex_init(m, &at); *slot = (uintptr_t)m;
+              }
+              return (pthread_mutex_t *)*slot;
+          }
+          static int a_mutex_init(uintptr_t *s, const long *attr) {
+              *s = (attr && (*attr & 3) == 1) ? 0x4000 : 0; mtx(s); return 0;
+          }
+          static int a_mutex_lock(uintptr_t *s) { return pthread_mutex_lock(mtx(s)); }
+          static int a_mutex_unlock(uintptr_t *s) { return pthread_mutex_unlock(mtx(s)); }
+          static int a_mutex_destroy(uintptr_t *s) {
+                        if (*s >= 0x10000) { pthread_mutex_destroy((void *)*s); free((void *)*s); }
+              *s = 0; return 0;
+          }
+          static pthread_cond_t *cnd(uintptr_t *slot) {
+              if (*slot < 0x10000) {
+                  pthread_cond_t *c = malloc(sizeof *c);
+                  pthread_cond_init(c, NULL); *slot = (uintptr_t)c;
+              }
+              return (pthread_cond_t *)*slot;
+          }
+          static int a_cond_init(uintptr_t *s, const void *attr) { (void)attr; *s = 0; cnd(s); return 0; }
+          static int a_cond_wait(uintptr_t *c, uintptr_t *m) { return pthread_cond_wait(cnd(c), mtx(m)); }
+          static int a_cond_signal(uintptr_t *c) { return pthread_cond_signal(cnd(c)); }
+          static int a_cond_destroy(uintptr_t *s) {
+              if (*s >= 0x10000) { pthread_cond_destroy((void *)*s); free((void *)*s); }
+              *s = 0; return 0;
+          }
+          static int a_create(pthread_t *t, const void *attr, void *(*fn)(void *), void *arg) {
+              (void)attr; return pthread_create(t, NULL, fn, arg);
+          }
+
+          /* таблица для C++ исключений */
+          static uint32_t a_find_exidx(uint32_t pc, int *count) {
+              if (pc >= (uint32_t)(uintptr_t)g_base && pc < (uint32_t)(uintptr_t)g_base + g_size) {
+                  *count = g_exidx_n; return g_exidx;
+              }
+              *count = 0; return 0;
+          }
+
+          #define F1(n) static SOFT float a_##n(float x) { return n(x); }
+          #define F2(n) static SOFT float a_##n(float x, float y) { return n(x, y); }
+          #define D1(n) static SOFT double a_##n(double x) { return n(x); }
+          #define D2(n) static SOFT double a_##n(double x, double y) { return n(x, y); }
+          F1(sinf) F1(cosf) F1(tanf) F1(sqrtf) F1(acosf) F1(asinf) F1(floorf) F1(ceilf) F1(logf) F1(expf)
+          F2(powf) F2(fmodf) F2(atan2f)
+          D1(sin) D1(cos) D1(sqrt) D1(floor) D1(exp) D1(log) D1(log10) D1(acos)
+          D2(pow) D2(fmod) D2(atan2)
+          static SOFT double a_strtod(const char *s, char **e) { return strtod(s, e); }
+
+          static void *gl(const char *n) {
+              void *p = dlsym(RTLD_DEFAULT, n);
+              if (!p) { printf("нет %s\n", n); exit(1); }
+              return p;
+          }
+          static SOFT void a_glClearColor(float r, float g, float b, float a) {
+              ((void (*)(float, float, float, float))gl("glClearColor"))(r, g, b, a);
+          }
+          static SOFT void a_glClearDepthf(float d) { ((void (*)(float))gl("glClearDepthf"))(d); }
+          static SOFT void a_glUniform1f(int l, float x) { ((void (*)(int, float))gl("glUniform1f"))(l, x); }
+          static SOFT void a_glUniform2f(int l, float x, float y) {
+              ((void (*)(int, float, float))gl("glUniform2f"))(l, x, y);
+          }
+          static SOFT void a_glUniform3f(int l, float x, float y, float z) {
+              ((void (*)(int, float, float, float))gl("glUniform3f"))(l, x, y, z);
+          }
+          static SOFT void a_glUniform4f(int l, float x, float y, float z, float w) {
+              ((void (*)(int, float, float, float, float))gl("glUniform4f"))(l, x, y, z, w);
+          }
+
+          #include "java.h"
+
+          #define S(n) {#n, (void *)a_##n}
+          static const struct { const char *name; void *fn; } shims[] = {
+              {"__android_log_print", (void *)a_alog}, {"__assert2", (void *)a_assert2},
+              {"__errno", (void *)a_errno}, {"_ctype_", (void *)&a_ctype}, {"__sF", (void *)a_sF},
+              {"__gnu_Unwind_Find_exidx", (void *)a_find_exidx},
+              {"setjmp", (void *)a_setjmp}, {"longjmp", (void *)a_longjmp}, S(fstat),
+              S(vfprintf), S(fprintf), S(fputs), S(fputc), S(fflush), S(fwrite),
+              {"pthread_mutex_init", (void *)a_mutex_init}, {"pthread_mutex_lock", (void *)a_mutex_lock},
+              {"pthread_mutex_unlock", (void *)a_mutex_unlock}, {"pthread_mutex_destroy", (void *)a_mutex_destroy},
+              {"pthread_cond_init", (void *)a_cond_init}, {"pthread_cond_wait", (void *)a_cond_wait},
+              {"pthread_cond_signal", (void *)a_cond_signal}, {"pthread_cond_destroy", (void *)a_cond_destroy},
+              {"pthread_create", (void *)a_create},
+              S(sinf), S(cosf), S(tanf), S(sqrtf), S(acosf), S(asinf), S(floorf), S(ceilf), S(logf), S(expf),
+              S(powf), S(fmodf), S(atan2f), S(sin), S(cos), S(sqrt), S(floor), S(exp), S(log), S(log10),
+              S(acos), S(pow), S(fmod), S(atan2), S(strtod),
+              S(glClearColor), S(glClearDepthf), S(glUniform1f), S(glUniform2f), S(glUniform3f), S(glUniform4f),
+          };
+          static void *shim(const char *n) {
+              for (size_t i = 0; i < sizeof shims / sizeof *shims; i++)
+                  if (!strcmp(shims[i].name, n)) return shims[i].fn;
+              return NULL;
+          }
+
+          /* поддельная Java-машина, нужна для JNI_OnLoad */
+          static int vm_ok(void) { return 0; }
+          static int vm_env(void *vm, void **env, int ver) { (void)vm; (void)ver; *env = &jenv; return 0; }
+          static void *vm_table[8] = {0, 0, 0, (void *)vm_ok, (void *)vm_ok, (void *)vm_ok, (void *)vm_env, (void *)vm_ok};
+          static void **fake_vm = vm_table;
+
+          static void crash(int sig, siginfo_t *si, void *ctx) {
+              uintptr_t pc = 0, lr = 0;
+          #ifdef __arm__
+              pc = ((ucontext_t *)ctx)->uc_mcontext.arm_pc;
+              lr = ((ucontext_t *)ctx)->uc_mcontext.arm_lr;
+          #endif
+              printf("ПАДЕНИЕ: сигнал %d, адрес %p, pc %#lx, lr %#lx (смещения в движке: %#lx %#lx)\n",
+                     sig, si->si_addr, (long)pc, (long)lr,
+                     (long)(pc - (uintptr_t)g_base), (long)(lr - (uintptr_t)g_base));
+              _exit(2);
+          }
+          END_H
+          cat > input.h <<'END_I'
+          /* ---------- управление ---------- */
+          typedef void (*touch_fn)(void *, void *, int, float, float)
+          #ifdef __arm__
+              __attribute__((pcs("aapcs")))
+          #endif
+              ;
+          typedef void (*hold_fn)(void *, void *, int);
+          typedef void (*press_fn)(void *, void *);
+
+          #define PAD "Java_at_nerbrothers_SuperJump_SuperJump_"
+          #define TOUCH "Java_org_cocos2dx_lib_Cocos2dxRenderer_nativeTouches"
+
+          static void draw_cursor(int x, int y, int h) {
+              void (*enable)(unsigned) = gl("glEnable"), (*disable)(unsigned) = gl("glDisable");
+              unsigned char (*enabled)(unsigned) = gl("glIsEnabled");
+              void (*geti)(unsigned, int *) = gl("glGetIntegerv");
+              void (*getf)(unsigned, float *) = gl("glGetFloatv");
+              void (*scissor)(int, int, int, int) = gl("glScissor");
+              void (*color)(float, float, float, float) = gl("glClearColor");
+              void (*clear)(unsigned) = gl("glClear");
+              int box[4];
+              float old[4];
+              unsigned char was = enabled(0x0C11); /* GL_SCISSOR_TEST */
+              geti(0x0C10, box);
+              getf(0x0C22, old);
+              enable(0x0C11);
+              for (int i = 0; i < 2; i++) {
+                  int r = i ? 4 : 7;
+                  scissor(x - r, h - y - r, 2 * r, 2 * r);
+                  color(i, i, i, 1);
+                  clear(0x4000);
+              }
+              color(old[0], old[1], old[2], old[3]);
+              scissor(box[0], box[1], box[2], box[3]);
+              if (!was) disable(0x0C11);
+          }
+
+          static void play(void *win, int w, int h, void (*render)(void *, void *)) {
+              SDL(int, SDL_NumJoysticks, (void));
+              SDL(int, SDL_IsGameController, (int));
+              SDL(void *, SDL_GameControllerOpen, (int));
+              SDL(const char *, SDL_GameControllerName, (void *));
+              SDL(void, SDL_GameControllerUpdate, (void));
+              SDL(uint8_t, SDL_GameControllerGetButton, (void *, int));
+              SDL(int16_t, SDL_GameControllerGetAxis, (void *, int));
+              SDL(void, SDL_PumpEvents, (void));
+              SDL(void, SDL_GL_SwapWindow, (void *));
+              SDL(unsigned, SDL_GetTicks, (void));
+              SDL(void, SDL_Delay, (unsigned));
+
+              void *pad = NULL;
+              printf("джойстиков: %d\n", SDL_NumJoysticks());
+              for (int i = 0; i < SDL_NumJoysticks() && !pad; i++)
+                  if (SDL_IsGameController(i)) pad = SDL_GameControllerOpen(i);
+              printf("геймпад: %s\n", pad ? SDL_GameControllerName(pad) : "НЕ НАЙДЕН, выход через 60 с");
+
+              touch_fn down = find(TOUCH "Begin"), up = find(TOUCH "End");
+              int (*key)(void *, void *, int) = find("Java_org_cocos2dx_lib_Cocos2dxRenderer_nativeKeyDown");
+              hold_fn face[4] = {find(PAD "gamePadButtonA"), find(PAD "gamePadButtonB"),
+                                 find(PAD "gamePadButtonX"), find(PAD "gamePadButtonY")};
+              hold_fn hold[4] = {find(PAD "joystickUp"), find(PAD "joystickDown"),
+                                 find(PAD "joystickRight"), find(PAD "joystickLeft")}; /* у игры стороны наоборот */
+              press_fn tap[4] = {find(PAD "remoteButtonUp"), find(PAD "remoteButtonDown"),
+                                 find(PAD "remoteButtonLeft"), find(PAD "remoteButtonRight")};
+              press_fn middle = find(PAD "remoteButtonMiddle"), pause = find(PAD "remoteButtonPlayPause");
+
+              int old_b[15] = {0}, old_d[4] = {0}, touching = 0, cx = w / 2, cy = h / 2, tx = 0, ty = 0;
+              unsigned start = SDL_GetTicks(), cursor_until = 0;
+              for (;;) {
+                  unsigned t0 = SDL_GetTicks();
+                  SDL_PumpEvents();
+                  if (pad) {
+                      int b[15], d[4];
+                      SDL_GameControllerUpdate();
+                      for (int i = 0; i < 15; i++) b[i] = SDL_GameControllerGetButton(pad, i);
+                      if (b[4] && b[6]) break; /* Select + Start */
+                      int lx = SDL_GameControllerGetAxis(pad, 0), ly = SDL_GameControllerGetAxis(pad, 1);
+                      d[0] = b[11] || ly < -16000;
+                      d[1] = b[12] || ly > 16000;
+                      d[2] = b[13] || lx < -16000;
+                      d[3] = b[14] || lx > 16000;
+                      for (int i = 0; i < 4; i++) {
+                          if (d[i] == old_d[i]) continue;
+                          hold[i](&jenv, NULL, d[i]);
+                          if (d[i]) tap[i](&jenv, NULL);
+                          old_d[i] = d[i];
+                      }
+                      for (int i = 0; i < 4; i++)
+                          if (b[i] != old_b[i]) face[i](&jenv, NULL, b[i]);
+                      if (b[0] && !old_b[0]) middle(&jenv, NULL);
+                      if (b[6] && !old_b[6]) pause(&jenv, NULL);
+                      if (!b[4] && old_b[4]) key(&jenv, NULL, 4); /* Select = «Назад» */
+
+                      /* курсор: правый стик, нажатие R1 или R2 */
+                      int rx = SDL_GameControllerGetAxis(pad, 2), ry = SDL_GameControllerGetAxis(pad, 3);
+                      if (abs(rx) > 8000 || abs(ry) > 8000) {
+                          cx += rx / 4000; cy += ry / 4000;
+                          cx = cx < 0 ? 0 : cx >= w ? w - 1 : cx;
+                          cy = cy < 0 ? 0 : cy >= h ? h - 1 : cy;
+                          cursor_until = t0 + 5000;
+                      }
+                      int press = b[10] || b[8] || SDL_GameControllerGetAxis(pad, 5) > 16000;
+                      if (press != touching) {
+                          if (press) { tx = cx; ty = cy; cursor_until = t0 + 5000; }
+                          (press ? down : up)(&jenv, NULL, 0, press ? tx : cx, press ? ty : cy);
+                          touching = press;
+                      }
+                      memcpy(old_b, b, sizeof b);
+                  } else if (t0 - start > 60000) break;
+
+                  render(&jenv, NULL);
+                  if (t0 < cursor_until) draw_cursor(cx, cy, h);
+                  SDL_GL_SwapWindow(win);
+                  unsigned spent = SDL_GetTicks() - t0;
+                  if (spent < 16) SDL_Delay(16 - spent);
+              }
+              printf("выход\n");
+              exit(0);
+          }
+          END_I
+          cat > loader.c <<'END_C'
+          /* Этап 4: картинка и управление. */
+          #define _GNU_SOURCE
+          #include <ctype.h>
+          #include <dlfcn.h>
+          #include <elf.h>
+          #include <errno.h>
+          #include <math.h>
+          #include <pthread.h>
+          #include <setjmp.h>
+          #include <sys/stat.h>
+          #include <signal.h>
+          #include <stdarg.h>
+          #include <ucontext.h>
+          #include <unistd.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/mman.h>
+
+          #if defined(__arm__)
+          #define MACHINE EM_ARM
+          #define R_REL R_ARM_RELATIVE
+          #define R_ABS R_ARM_ABS32
+          #define R_GLOB R_ARM_GLOB_DAT
+          #define R_JUMP R_ARM_JUMP_SLOT
+          #else /* x86: только для проверки самого загрузчика на ПК */
+          #define MACHINE EM_386
+          #define R_REL R_386_RELATIVE
+          #define R_ABS R_386_32
+          #define R_GLOB R_386_GLOB_DAT
+          #define R_JUMP R_386_JMP_SLOT
+          #endif
+
+          #include "shims.h"
+
+          static Elf32_Sym *g_sym;
+          static const char *g_str;
+          static void *find(const char *name) {
+              for (Elf32_Sym *s = g_sym + 1; (const char *)s < g_str; s++)
+                  if (s->st_shndx != SHN_UNDEF && !strcmp(g_str + s->st_name, name)) return g_base + s->st_value;
+              printf("в движке нет %s\n", name);
+              exit(1);
+          }
+
+          #define SDL(ret, name, args) ret (*name) args = (ret (*) args)gl(#name)
+          #include "input.h"
+
+          static void run(void) {
+              if (access("game.apk", R_OK)) { printf("нет файла game.apk в папке lepsworld\n"); exit(1); }
+              mkdir("save", 0777);
+              pref_load();
+              if (!dlopen("libSDL2-2.0.so.0", RTLD_NOW | RTLD_GLOBAL)) { printf("SDL2: %s\n", dlerror()); exit(1); }
+              SDL(int, SDL_Init, (unsigned));
+              SDL(const char *, SDL_GetError, (void));
+              SDL(int, SDL_GL_SetAttribute, (int, int));
+              SDL(void *, SDL_CreateWindow, (const char *, int, int, int, int, unsigned));
+              SDL(void *, SDL_GL_CreateContext, (void *));
+              SDL(void, SDL_GL_GetDrawableSize, (void *, int *, int *));
+              if (SDL_Init(0x2030)) { printf("SDL_Init: %s\n", SDL_GetError()); exit(1); }
+              SDL_GL_SetAttribute(21, 4); /* OpenGL ES 2.0 */
+              SDL_GL_SetAttribute(17, 2);
+              SDL_GL_SetAttribute(18, 0);
+              SDL_GL_SetAttribute(7, 8);
+              void *win = SDL_CreateWindow("Lep", 0, 0, 640, 480, 0x1003);
+              if (!win || !SDL_GL_CreateContext(win)) { printf("окно: %s\n", SDL_GetError()); exit(1); }
+              audio_init();
+              int w = 640, h = 480;
+              SDL_GL_GetDrawableSize(win, &w, &h);
+              printf("окно %dx%d\n", w, h);
+
+              init_bitmap = find("Java_org_cocos2dx_lib_Cocos2dxBitmap_nativeInitBitmapDC");
+              void (*set_apk)(void *, void *, void *) = find("Java_org_cocos2dx_lib_Cocos2dxHelper_nativeSetApkPath");
+              void (*set_inches)(void *, void *, int) = find("Java_at_nerbrothers_SuperJump_SuperJump_nativeSetInches");
+              void (*init)(void *, void *, int, int) = find("Java_org_cocos2dx_lib_Cocos2dxRenderer_nativeInit");
+                        void (*render)(void *, void *) = find("Java_org_cocos2dx_lib_Cocos2dxRenderer_nativeRender");
+              static char apk[1100];
+              if (!getcwd(apk, 1024)) exit(1);
+              strcat(apk, "/game.apk");
+              printf("nativeSetApkPath\n");
+              set_apk(&jenv, NULL, apk);
+              printf("nativeSetInches\n");
+              set_inches(&jenv, NULL, 4);
+              printf("nativeInit\n");
+              init(&jenv, NULL, w, h);
+              printf("nativeInit выполнен\n");
+              play(win, w, h, render);
+          }
+
+          static void die(const char *msg) { fprintf(stderr, "ОШИБКА: %s\n", msg); exit(1); }
+
+          int main(int argc, char **argv) {
+              setvbuf(stdout, NULL, _IONBF, 0);
+              init_ctype();
+              java_init();
+              struct sigaction sa = {0};
+              sa.sa_sigaction = crash;
+              sa.sa_flags = SA_SIGINFO;
+              sigaction(SIGSEGV, &sa, NULL);
+              sigaction(SIGBUS, &sa, NULL);
+              sigaction(SIGILL, &sa, NULL);
+              sigaction(SIGABRT, &sa, NULL);
+              const char *path = argc > 1 ? argv[1] : "libcocos2dcpp.so";
+              FILE *f = fopen(path, "rb");
+              if (!f) die("не открывается libcocos2dcpp.so");
+              fseek(f, 0, SEEK_END);
+              long size = ftell(f);
+              rewind(f);
+              uint8_t *file = malloc(size);
+              if (!file || fread(file, 1, size, f) != (size_t)size) die("ошибка чтения");
+              fclose(f);
+
+              Elf32_Ehdr *eh = (Elf32_Ehdr *)file;
+              if (memcmp(eh->e_ident, ELFMAG, SELFMAG) || eh->e_ident[EI_CLASS] != ELFCLASS32 ||
+                  eh->e_machine != MACHINE)
+                  die("архитектура библиотеки не совпадает (для R36S нужна lib/armeabi-v7a)");
+
+              Elf32_Phdr *ph = (Elf32_Phdr *)(file + eh->e_phoff);
+              Elf32_Addr top = 0;
+              for (int i = 0; i < eh->e_phnum; i++)
+                  if (ph[i].p_type == PT_LOAD && ph[i].p_vaddr + ph[i].p_memsz > top)
+                      top = ph[i].p_vaddr + ph[i].p_memsz;
+
+              uint8_t *base = mmap(NULL, top, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+              if (base == MAP_FAILED) die("mmap");
+              Elf32_Dyn *dyn = NULL;
+              for (int i = 0; i < eh->e_phnum; i++) {
+                  if (ph[i].p_type == PT_LOAD)
+                      memcpy(base + ph[i].p_vaddr, file + ph[i].p_offset, ph[i].p_filesz);
+                  if (ph[i].p_type == PT_DYNAMIC)
+                      dyn = (Elf32_Dyn *)(base + ph[i].p_vaddr);
+                  if (ph[i].p_type == 0x70000001) { /* PT_ARM_EXIDX */
+                      g_exidx = (uint32_t)(uintptr_t)(base + ph[i].p_vaddr);
+                      g_exidx_n = ph[i].p_memsz / 8;
+                  }
+              }
+              if (!dyn) die("нет PT_DYNAMIC");
+
+              Elf32_Sym *sym = NULL;
+              const char *str = NULL;
+              Elf32_Rel *rel = NULL, *plt = NULL;
+              size_t relsz = 0, pltsz = 0, initsz = 0;
+              void (**init)(void) = NULL;
+              g_base = base;
+              g_size = top;
+              for (; dyn->d_tag != DT_NULL; dyn++) {
+                  void *p = base + dyn->d_un.d_ptr;
+                  switch (dyn->d_tag) {
+                  case DT_SYMTAB: sym = p; break;
+                  case DT_STRTAB: str = p; break;
+                  case DT_REL: rel = p; break;
+                  case DT_JMPREL: plt = p; break;
+                  case DT_RELSZ: relsz = dyn->d_un.d_val; break;
+                  case DT_INIT_ARRAY: init = p; break;
+                  case DT_INIT_ARRAYSZ: initsz = dyn->d_un.d_val; break;
+                  case DT_PLTRELSZ: pltsz = dyn->d_un.d_val; break;
+                  }
+              }
+              if (!sym || !str) die("нет таблицы символов");
+
+              const char *libs[] = {"libGLESv2.so.2", "libz.so.1", "libm.so.6", "libstdc++.so.6"};
+              for (int i = 0; i < 4; i++)
+                  if (!dlopen(libs[i], RTLD_NOW | RTLD_GLOBAL))
+                      printf("нет системной библиотеки: %s\n", dlerror());
+
+              int found = 0, missing = 0, unknown = 0;
+              Elf32_Rel *tables[] = {rel, plt};
+              size_t sizes[] = {relsz, pltsz};
+              for (int t = 0; t < 2; t++) {
+                  for (size_t i = 0; i < sizes[t] / sizeof(Elf32_Rel); i++) {
+                      Elf32_Rel *r = &tables[t][i];
+                      uint32_t *where = (uint32_t *)(base + r->r_offset);
+                      unsigned type = ELF32_R_TYPE(r->r_info);
+                      Elf32_Sym *s = &sym[ELF32_R_SYM(r->r_info)];
+                      if (type == R_REL) { *where += (uint32_t)(uintptr_t)base; continue; }
+                      if (type != R_ABS && type != R_GLOB && type != R_JUMP) { unknown++; continue; }
+                      uint32_t value;
+                      if (s->st_shndx != SHN_UNDEF) {
+                          value = (uint32_t)(uintptr_t)(base + s->st_value);
+                      } else {
+                          void *host = shim(str + s->st_name);
+                          if (!host) host = dlsym(RTLD_DEFAULT, str + s->st_name);
+                          if (host) found++;
+                          else { missing++; printf("MISSING %s\n", str + s->st_name); }
+                          value = (uint32_t)(uintptr_t)host;
+                      }
+                      *where = (type == R_ABS) ? *where + value : value;
+                  }
+              }
+              printf("Загружено по адресу %p, %u байт\n", (void *)base, (unsigned)top);
+              printf("Импорты: найдено %d, не хватает %d, неизвестных релокаций %d\n",
+                     found, missing, unknown);
+              if (missing || unknown) die("остались неразрешённые импорты");
+
+              uintptr_t page = sysconf(_SC_PAGESIZE);
+              for (int i = 0; i < eh->e_phnum; i++) {
+                  if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X)) continue;
+                  uintptr_t from = (uintptr_t)(base + ph[i].p_vaddr) & ~(page - 1);
+                  uintptr_t to = (uintptr_t)(base + ph[i].p_vaddr + ph[i].p_memsz);
+                  if (mprotect((void *)from, to - from, PROT_READ | PROT_EXEC)) die("mprotect");
+              }
+              __builtin___clear_cache((char *)base, (char *)base + top);
+
+              size_t n = initsz / sizeof *init;
+              printf("Конструкторов: %u\n", (unsigned)n);
+              for (size_t i = 0; i < n; i++) {
+                  if (!init[i] || (intptr_t)init[i] == -1) continue;
+                  init[i]();
+              }
+              printf("Конструкторы выполнены\n");
+
+              int (*onload)(void *, void *) = NULL;
+              for (Elf32_Sym *s = sym + 1; (const char *)s < str; s++)
+                  if (s->st_shndx != SHN_UNDEF && !strcmp(str + s->st_name, "JNI_OnLoad"))
+                      onload = (void *)(base + s->st_value);
+              if (!onload) die("нет JNI_OnLoad");
+              printf("JNI_OnLoad -> %#x\n", onload(&fake_vm, NULL));
+              g_sym = sym;
+              g_str = str;
+              run();
+              return 0;
+          }
+          END_C
+          cat > "out/Lep's World.sh" <<'END_SH'
+          #!/bin/bash
+          # Этап 5: управление и звук. Отчёт в lepsworld/log.txt
+          GAMEDIR="$(dirname "$(readlink -f "$0")")/lepsworld"
+          for c in /opt/system/Tools/PortMaster /opt/tools/PortMaster /roms/ports/PortMaster; do
+            if [ -f "$c/control.txt" ]; then
+              controlfolder="$c"
+              source "$c/control.txt"
+              get_controls
+              break
+            fi
+          done
+          cd "$GAMEDIR" || exit 1
+          chmod +x ./lwloader 2>/dev/null
+          # звуки распаковываются из game.apk один раз
+          [ -f assets/jump1.ogg ] || unzip -o -q game.apk 'assets/*.ogg' 'assets/*.mp3' -d .
+          export LD_LIBRARY_PATH=/usr/lib/arm-linux-gnueabihf
+          export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
+          ./lwloader ./libcocos2dcpp.so > log.txt 2>&1
+          echo "код выхода $?" >> log.txt
+          END_SH
+      - name: Build
+        run: arm-linux-gnueabihf-gcc -O2 -Wall loader.c -o out/lepsworld/lwloader -ldl -lm -lpthread
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lepsworld-r36s
+          path: out
